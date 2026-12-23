@@ -8,15 +8,20 @@ Pour chaque modèle :
   1. évaluation avant entraînement  = logit lens
   2. entraînement (un passage sur --tokens tokens)
   3. évaluation après entraînement  = tuned lens
-  4. lenses/<modèle>.pt  (translateurs + les deux évaluations)
+  4. lenses/<modèle><suffixe>.pt  (translateurs + les deux évaluations)
 
 Usage :
-    python train_lens.py                                   # les 3 modèles de config.MODELS
+    python train_lens.py                                   # les modèles actifs de config.MODELS
     python train_lens.py --models qwen3.5-2b --tokens 1e6  # essai rapide
     python train_lens.py --models qwen3.5-9b --groups 2    # si le 9B manque de VRAM
 
+    # toutes les couches (0 .. avant-dernière), sans toucher aux lens existants :
+    python train_lens.py --models qwen3.5-2b qwen3.5-4b --min-layer 0 --suffix -all
+    -> lenses/qwen3.5-2b-all.pt, lenses/qwen3.5-4b-all.pt
+
 --groups N : entraîne les couches en N groupes successifs (moins de VRAM pour les
 gradients et le momentum, mais N passages sur les données).
+Un lens existant n'est jamais écrasé sans --overwrite (vérifié avant de charger le modèle).
 """
 import os
 # GPU Intel (XPU) : autorise les allocations de plus de 4 Go (sinon OutOfMemoryError
@@ -25,6 +30,7 @@ os.environ["UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS"] = "1"
 os.environ["SYCL_PI_LEVEL_ZERO_USE_RELAXED_ALLOCATION_LIMITS"] = "1"
 
 import argparse
+import time
 from pathlib import Path
 
 import torch
@@ -36,6 +42,11 @@ from early_exit.models.factory import ModelFactory
 from early_exit.utils import free_memory
 
 LENS_DIR = Path("lenses")
+
+
+def stage(k: int, n: int, msg: str) -> None:
+    """Annonce une étape, bien visible dans le terminal et les journaux."""
+    tqdm.write(f"\n=== [étape {k}/{n}] {msg}  ({time.strftime('%Y-%m-%d %H:%M:%S')}) ===")
 
 
 def load_sequences(tokenizer, n_seqs: int, seq_len: int, dataset: str, subset: str | None,
@@ -74,11 +85,19 @@ def print_comparison(before: dict, after: dict) -> None:
     tqdm.write(f"  dernière couche : ppl {after['final_ppl']:.2f}")
 
 
+def lens_path(model_name: str, args) -> Path:
+    return LENS_DIR / f"{model_name}{args.suffix}.pt"
+
+
 def train_model(model_name: str, quant, args) -> Path:
-    tqdm.write(f"\n######## {model_name} ########")
+    tqdm.write(f"\n######## tuned lens {model_name} -> {lens_path(model_name, args)} ########")
+    t_start = time.perf_counter()
+    stage(1, 5, f"tuned lens {model_name} : chargement du modèle")
     adapter = ModelFactory.load_class(name=model_name, quant=quant)
     try:
         n_train = int(args.tokens) // args.seq_len
+        stage(2, 5, f"tuned lens {model_name} : données {args.dataset} "
+                    f"({args.val} séquences de validation + {n_train} d'entraînement, {args.seq_len} tokens)")
         seqs = load_sequences(adapter.tokenizer, args.val + n_train, args.seq_len,
                               args.dataset, args.subset)
         val, train = seqs[:args.val], seqs[args.val:]
@@ -88,7 +107,10 @@ def train_model(model_name: str, quant, args) -> Path:
                    f"{sum(p.numel() for p in lens.parameters()) / 1e6:.0f} M paramètres, "
                    f"{len(train)} séquences d'entraînement")
 
+        stage(3, 5, f"tuned lens {model_name} : évaluation avant entraînement (= logit lens)")
         before = lens.evaluate(adapter, val, chunk=args.chunk)   # translateurs à zéro = logit lens
+        stage(4, 5, f"tuned lens {model_name} : entraînement "
+                    f"({len(train) // args.seqs_per_step} pas x {args.groups} groupe(s))")
 
         history = []
         groups = [lens.layers[i::args.groups] for i in range(args.groups)]
@@ -98,17 +120,18 @@ def train_model(model_name: str, quant, args) -> Path:
                 adapter, train, layers=layers, lr=args.lr, seqs_per_step=args.seqs_per_step,
                 chunk=args.chunk, desc=desc)]
 
+        stage(5, 5, f"tuned lens {model_name} : évaluation après entraînement et sauvegarde")
         after = lens.evaluate(adapter, val, chunk=args.chunk)
         print_comparison(before, after)
 
         path = lens.save(
-            LENS_DIR / f"{model_name}.pt",
+            lens_path(model_name, args),
             train={"dataset": args.dataset, "subset": args.subset, "tokens": len(train) * args.seq_len,
                    "seq_len": args.seq_len, "lr": args.lr, "seqs_per_step": args.seqs_per_step,
-                   "groups": args.groups, "history": history},
+                   "groups": args.groups, "min_layer": lens.layers[0], "history": history},
             eval={"logit": before, "tuned": after},
         )
-        tqdm.write(f"Lens : {path}")
+        tqdm.write(f"Lens : {path} ({(time.perf_counter() - t_start) / 60:.0f} min au total)")
         return path
     finally:
         del adapter
@@ -116,9 +139,10 @@ def train_model(model_name: str, quant, args) -> Path:
 
 
 def main():
-    names = [m for m, _ in MODELS]
+    quants = dict(MODELS)   # modèles actifs de config.py ; les autres sont chargés sans quantification
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--models", nargs="+", default=names, choices=names)
+    ap.add_argument("--models", nargs="+", default=list(quants),
+                    help="défaut : modèles actifs de config.MODELS ; ex. qwen3.5-2b qwen3.5-4b")
     ap.add_argument("--tokens", type=float, default=5e6, help="tokens d'entraînement (défaut 5e6)")
     ap.add_argument("--val", type=int, default=16, help="séquences d'évaluation (défaut 16)")
     ap.add_argument("--seq-len", type=int, default=2048)
@@ -126,14 +150,20 @@ def main():
     ap.add_argument("--seqs-per-step", type=int, default=8)
     ap.add_argument("--chunk", type=int, default=256, help="tokens par bloc de logits")
     ap.add_argument("--groups", type=int, default=1)
-    ap.add_argument("--min-layer", type=int, default=None, help="défaut : n_layers // 2")
+    ap.add_argument("--min-layer", type=int, default=None, help="défaut : n_layers // 2 ; 0 = toutes les couches")
+    ap.add_argument("--suffix", default="", help="lenses/<modèle><suffixe>.pt (ex. -all)")
+    ap.add_argument("--overwrite", action="store_true", help="autorise l'écrasement d'un lens existant")
     ap.add_argument("--dataset", default="HuggingFaceFW/fineweb")
     ap.add_argument("--subset", default="sample-10BT")
     args = ap.parse_args()
 
-    for model_name, quant in MODELS:
-        if model_name in args.models:
-            train_model(model_name, quant, args)
+    if not args.overwrite:   # avant tout chargement : ne pas perdre des heures pour rien
+        existing = [str(lens_path(m, args)) for m in args.models if lens_path(m, args).exists()]
+        if existing:
+            ap.error(f"lens déjà présent(s) : {', '.join(existing)} (--suffix autre ou --overwrite)")
+
+    for model_name in args.models:
+        train_model(model_name, quants.get(model_name), args)
 
 
 if __name__ == "__main__":

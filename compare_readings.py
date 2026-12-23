@@ -1,13 +1,21 @@
-"""Logit lens vs tuned lens vs lexframe : lisent-ils la même chose ?
+"""Logit lens vs tuned lens vs Jacobian lens vs lexframe : lisent-ils la même chose ?
 
 Pour des tokens tirés de textes jamais vus par aucun lens, à chaque couche de la
-plage du tuned lens (n_layers // 2 .. dernière), chaque lens donne une distribution
-sur le vocabulaire. On mesure :
+plage du tuned lens (avec un lens « -all » : toutes les couches) + la dernière,
+chaque lens donne une distribution sur le vocabulaire. On mesure :
   A. accord entre lens, deux à deux : divergence de Jensen-Shannon, accord top-1,
      recouvrement des top-10 (Jaccard) ;
-  B. chaque lens vs la sortie finale du modèle : KL(finale || lens), accord top-1,
-     log10 du rang du top-1 final dans le lens ;
+  B. chaque lens vs la sortie finale du modèle : KL(finale || lens), JS(finale, lens),
+     accord top-1, top-10, log10 du rang du top-1 final dans le lens ;
   C. entropie croisée sur le vrai token suivant.
+  D. temps (passe séparée, --timing-tokens tokens WikiText) : lecture d'UNE couche par
+     chaque lens (ms, médiane), et temps cumulé du modèle jusqu'à chaque bloc pour
+     générer un token avec le cache -> figure tradeoff_<jeu>.png (précision vs temps).
+
+Jacobian lens (Gurnee et al., 2026) : matrices J_l ajustées par fit_jacobian_lens.py
+(lexframe.baselines.JacobianLens), lecture lm_head(norm(J h)). Chez lexframe J_l
+s'applique à l'entrée du bloc l : couche i ici (sortie du bloc i) -> J[i + 1] ;
+dernière couche : identité. Contrôle : mêmes lectures que lexframe.baselines.
 Moyennes par couche, IC 95 % par bootstrap sur les séquences (les positions d'une
 même séquence ne sont pas indépendantes), différences appariées entre lens.
 
@@ -21,13 +29,18 @@ comme le tuned lens est entraîné sur FineWeb.
 Numérotation : couche i = sortie du bloc i (convention de early_exit/layers.py).
 Chez lexframe la couche 0 est l'embedding : couche i ici = trace[i + 1] lexframe.
 Contrôles (le script s'arrête si l'un échoue) : états cachés identiques entre
-lexframe et l'adapter, dernière couche identique pour les trois lens, reproduction
-des évaluations enregistrées dans le fichier du tuned lens.
+lexframe et l'adapter, Jacobian lens identique à lexframe.baselines, dernière couche
+identique pour tous les lens, reproduction des évaluations enregistrées dans le
+fichier du tuned lens.
+
+La calibration de lexframe est mise en cache (~/.cache/lexframe ou $LEXFRAME_CACHE) :
+sur une nouvelle machine elle est refaite (de quelques minutes à ~35 min pour le 4B).
 
 Usage :
   python compare_readings.py --pilot                  # 5 séquences / jeu, chronométrage
   python compare_readings.py                          # production
-  python compare_readings.py --model qwen3.5-4b --datasets wikitext
+  python compare_readings.py --model qwen3.5-2b --lens lenses/qwen3.5-2b-all.pt \\
+      --jacobian lenses/qwen3.5-2b-jacobian.pt --out results/paper/qwen3.5-2b
 """
 import os
 # GPU Intel (XPU) : allocations > 4 Go (cf. train_lens.py). Avant l'import de torch.
@@ -35,6 +48,7 @@ os.environ["UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS"] = "1"
 os.environ["SYCL_PI_LEVEL_ZERO_USE_RELAXED_ALLOCATION_LIMITS"] = "1"
 
 import argparse
+import itertools
 import json
 import math
 import sys
@@ -58,12 +72,14 @@ from early_exit.layers import _forward_trace
 from early_exit.lens import TunedLens, _device, _hidden_size
 from early_exit.models.factory import ModelFactory
 from early_exit.utils import timestamp
-from train_lens import load_sequences
+from train_lens import load_sequences, stage
 
-LENSES = ["logit", "tuned", "lexframe"]
-PAIRS = [("logit", "tuned"), ("logit", "lexframe"), ("tuned", "lexframe")]
-COLORS = {"logit": "#eb6834", "tuned": "#2a78d6", "lexframe": "#00b894",      # validés
-          "logit-tuned": "#6a4ce2", "logit-lexframe": "#f2a600", "tuned-lexframe": "#008a17"}
+LENSES = ["logit", "tuned", "jacobian", "lexframe"]
+# toutes les paires ; garde les noms des anciens résultats (logit-tuned, logit-lexframe, tuned-lexframe)
+PAIRS = list(itertools.combinations(LENSES, 2))
+COLORS = {"logit": "#eb6834", "tuned": "#2a78d6", "jacobian": "#8e44ad", "lexframe": "#00b894",
+          "logit-tuned": "#6a4ce2", "logit-lexframe": "#f2a600", "tuned-lexframe": "#008a17",
+          "logit-jacobian": "#c2185b", "tuned-jacobian": "#00838f", "jacobian-lexframe": "#8d6e63"}
 INK, INK_2, GRID = "#0b0b0b", "#52514e", "#e4e3df"
 
 PROMPTS = [
@@ -79,6 +95,7 @@ TOL_FINAL_JS = 5e-3   # contrôle 2 : JS moyenne max à la dernière couche
 TOL_TIE = 0.25        # contrôle 2 (pas de bf16 = 0,125 pour des logits entre 16 et 32) : écart top-1 / top-2 (nats) sous lequel un désaccord est une égalité
 TOL_REPRO_TOP1 = 0.01  # contrôle 4 : écart absolu max d'accord top-1
 TOL_REPRO_KL = 0.05    # contrôle 4 : écart relatif max de KL
+TOL_JACOBIAN_JS = 5e-3  # contrôle 5 : JS max entre notre Jacobian lens et celui de lexframe.baselines
 
 
 class CheckFailed(RuntimeError):
@@ -135,12 +152,21 @@ def as_2d(x) -> torch.Tensor:
     return x.reshape(-1, x.shape[-1])
 
 
-def readings(adapter, lens, trace, lex, pos: int, layers: list) -> dict:
-    """Log-probabilités [n_layers, V] (float32) des trois lens à la position pos."""
+def jacobian_states(J: torch.Tensor, h: torch.Tensor, layers: list) -> torch.Tensor:
+    """États [nL, H] lus par le Jacobian lens : J[l + 1] h (entrée du bloc l + 1 chez
+    lexframe = sortie du bloc l ici) ; identité pour la dernière couche."""
+    rows = [(h[j].float() @ J[l + 1].float().T).to(h.dtype) if l + 1 < J.shape[0] else h[j]
+            for j, l in enumerate(layers)]
+    return torch.stack(rows)
+
+
+def readings(adapter, lens, J, trace, lex, pos: int, layers: list) -> dict:
+    """Log-probabilités [n_layers, V] (float32) des quatre lens à la position pos."""
     h = trace[layers, pos]                                           # [nL, H]
     out = {
         "logit": adapter.get_logits(h),
         "tuned": adapter.get_logits(torch.stack([lens(h[j], l) for j, l in enumerate(layers)])),
+        "jacobian": adapter.get_logits(jacobian_states(J, h, layers)),
         "lexframe": as_2d(lex.at(pos)[[l + 1 for l in layers]].logits()),
     }
     dev = h.device
@@ -173,12 +199,126 @@ def token_metrics(lp: dict, target: int) -> dict:
     for name in LENSES:
         x = lp[name]
         m[f"kl_final/{name}"] = (p_final * (final - x)).sum(-1)
+        m[f"js_final/{name}"] = js(final.expand_as(x), x)
         m[f"top1_final/{name}"] = (x.argmax(-1) == top_final).float()
         rank = (x > x[:, top_final, None]).sum(-1).float() + 1
         m[f"log10rank_final/{name}"] = torch.log10(rank)
         m[f"top{TOPK}_final/{name}"] = (rank <= TOPK).float()
         m[f"ce/{name}"] = -x[:, target]
     return {k: v.detach().cpu().numpy().astype(np.float64) for k, v in m.items()}
+
+
+# ---------- Temps ----------
+
+def sync(dev: torch.device) -> None:
+    """Attend la fin des calculs GPU (sinon on chronomètre le lancement, pas le calcul)."""
+    if dev.type == "cuda":
+        torch.cuda.synchronize(dev)
+    elif dev.type == "xpu":
+        torch.xpu.synchronize(dev)
+
+
+def read_one(name: str, adapter, lens, J, h: torch.Tensor, lex, pos: int, l: int) -> torch.Tensor:
+    """Lecture d'UNE couche l par un lens, comme le ferait l'early exit : log-probabilités [1, V].
+    h = sortie du bloc l à la position pos (calcul commun à tous les lens, non compté)."""
+    if name == "logit":
+        z = adapter.get_logits(h[None])
+    elif name == "tuned":
+        z = adapter.get_logits(lens(h, l)[None])
+    elif name == "jacobian":
+        z = adapter.get_logits(jacobian_states(J, h[None], [l]))
+    else:   # lexframe : les 64 simulations des couches restantes sont faites ici (rien en cache)
+        z = as_2d(lex.at(pos)[[l + 1]].logits())
+    return F.log_softmax(z.float(), -1)
+
+
+def decode_times(adapter, blocks, ids: torch.Tensor, pos: int, dev) -> tuple:
+    """Un pas de génération avec le cache du préfixe ids[:pos + 1] : temps cumulés (ms)
+    à la sortie de chaque bloc, et temps total (tête de sortie comprise)."""
+    marks = []
+
+    def mark(*_):          # renvoie None : ne modifie pas la sortie du bloc
+        sync(dev)
+        marks.append(time.perf_counter())
+
+    with torch.no_grad():
+        cache = adapter.model(input_ids=ids[:, :pos + 1], use_cache=True).past_key_values
+        hooks = [b.register_forward_hook(mark) for b in blocks]
+        try:
+            sync(dev)
+            t0 = time.perf_counter()
+            adapter.model(input_ids=ids[:, pos + 1:pos + 2], past_key_values=cache, use_cache=True)
+            sync(dev)
+            t1 = time.perf_counter()
+        finally:
+            for hk in hooks:
+                hk.remove()
+    return [(m - t0) * 1e3 for m in marks], (t1 - t0) * 1e3
+
+
+def quartiles(rows) -> dict:
+    """rows : [n_points][n_mesures] -> médiane et quartiles par point."""
+    a = [np.asarray(r, dtype=np.float64) for r in rows]
+    return {"median": [float(np.median(x)) for x in a],
+            "q25": [float(np.percentile(x, 25)) for x in a],
+            "q75": [float(np.percentile(x, 75)) for x in a]}
+
+
+def timing_pass(adapter, lens, J, frame, seqs: list, layers: list, n_tokens: int, rng) -> dict:
+    """Temps de lecture de chaque lens à chaque couche (une couche à la fois) et temps du
+    modèle pour un token, sur les mêmes tokens pour tous. Échauffement non chronométré."""
+    dev = _device(adapter)
+    blocks = frame._m.layers                  # blocs du modèle, trouvés par lexframe
+    per_seq = max(1, -(-n_tokens // len(seqs)))
+    picks = [(s, p) for s in range(len(seqs))
+             for p in sample_positions(rng, seqs[s].shape[1], per_seq)][:n_tokens]
+    read = {name: [[] for _ in layers] for name in LENSES}
+    prefix, full, error = [], [], None
+    bar = tqdm(total=len(picks), desc=f"chronométrage ({len(LENSES)} lens x {len(layers)} couches, une à la fois)",
+               unit="token")
+    for i, (s, pos) in enumerate(picks):
+        ids = seqs[s].to(dev)
+        with torch.no_grad():
+            trace = _forward_trace(adapter, ids, keep=ids.shape[1])
+            lex = lex_trace(frame, ids)
+            if i == 0:   # échauffement : premiers appels plus lents (noyaux, allocations)
+                for name in LENSES:
+                    for l in layers:
+                        read_one(name, adapter, lens, J, trace[l, pos], lex, pos, l)
+        if i == 0:
+            try:
+                decode_times(adapter, blocks, ids, pos, dev)
+            except Exception as e:   # mesure facultative : le reste de la passe continue
+                error = f"{type(e).__name__}: {e}"
+                tqdm.write(f"temps du modèle non mesuré ({error})")
+        for name in LENSES:
+            bar.set_postfix_str(name)
+            for j, l in enumerate(layers):
+                h = trace[l, pos]
+                with torch.no_grad():
+                    sync(dev)
+                    t0 = time.perf_counter()
+                    read_one(name, adapter, lens, J, h, lex, pos, l)
+                    sync(dev)
+                read[name][j].append((time.perf_counter() - t0) * 1e3)
+        if error is None:
+            marks, total = decode_times(adapter, blocks, ids, pos, dev)
+            if len(marks) != adapter.num_layers:
+                error = f"{len(marks)} blocs chronométrés au lieu de {adapter.num_layers}"
+            else:
+                prefix.append([marks[l] for l in layers])
+                full.append(total)
+        del trace, lex
+        bar.update(1)
+    bar.close()
+    out = {"n_tokens": len(picks), "unit": "ms",
+           "device": torch.cuda.get_device_name(dev) if dev.type == "cuda" else str(dev),
+           "readout_ms": {name: quartiles(read[name]) for name in LENSES},
+           "decode_error": error}
+    if prefix:
+        out["prefix_ms"] = quartiles(np.array(prefix).T)       # jusqu'à la sortie du bloc l
+        out["full_ms"] = quartiles([full])                     # un token, modèle complet
+    return out
 
 
 # ---------- Contrôles ----------
@@ -196,8 +336,33 @@ def check_alignment(trace, lex, positions: list, layers: list) -> dict:
     return out
 
 
+def lens_trace(lens, ids: torch.Tensor):
+    """État d'un lens de lexframe.baselines pour une séquence de token IDs."""
+    try:
+        return lens.state(ids[0].cpu())
+    except (TypeError, ValueError):
+        return lens.state(ids[0].tolist())
+
+
+def check_jacobian(adapter, J, ids, trace, positions: list, layers: list) -> dict:
+    """Contrôle 5 : notre Jacobian lens (J[i + 1] sur la sortie du bloc i) donne les
+    mêmes distributions que lexframe.baselines.JacobianLens avec les mêmes matrices
+    (vérifie la correspondance des numéros de couche)."""
+    from lexframe.baselines import JacobianLens
+    ref = JacobianLens(adapter.model, adapter.tokenizer)
+    ref.jacobian = J
+    state = lens_trace(ref, ids)
+    worst = 0.0
+    for pos in positions:
+        h = trace[layers, pos]
+        ours = F.log_softmax(adapter.get_logits(jacobian_states(J, h, layers)).float(), -1)
+        theirs = F.log_softmax(as_2d(state[[l + 1 for l in layers], pos].logits()).to(h.device).float(), -1)
+        worst = max(worst, js(ours, theirs).max().item())
+    return {"max_js": worst, "ok": worst <= TOL_JACOBIAN_JS}
+
+
 def check_final(per_token: dict) -> dict:
-    """Contrôle 2 : à la dernière couche, les trois lens donnent la sortie du modèle.
+    """Contrôle 2 : à la dernière couche, tous les lens donnent la sortie du modèle.
     Lexframe lit la dernière couche avec une norme finale en float32, l'adapter en
     bf16 : un top-1 peut basculer quand les deux premiers tokens sont quasi à égalité.
     Un désaccord top-1 n'est donc une erreur que si l'écart top-1 / top-2 de la sortie
@@ -261,10 +426,12 @@ def summarize(per_token: list, seq_of: list, n_boot: int, rng) -> dict:
 
     keys = per_token[0].keys()
     out = {k: stats(seq_means([t[k] for t in per_token])) for k in keys}
-    for metric in ("kl_final", "top1_final", f"top{TOPK}_final", "log10rank_final", "ce"):
+    for metric in ("kl_final", "js_final", "top1_final", f"top{TOPK}_final", "log10rank_final", "ce"):
         if f"{metric}/logit" not in keys:
             continue
         for a, b in PAIRS:
+            if f"{metric}/{a}" not in keys or f"{metric}/{b}" not in keys:
+                continue
             diff = seq_means([t[f"{metric}/{b}"] - t[f"{metric}/{a}"] for t in per_token])
             out[f"diff/{metric}/{b}-minus-{a}"] = stats(diff)
     return out
@@ -275,6 +442,8 @@ def summarize(per_token: list, seq_of: list, n_boot: int, rng) -> dict:
 MAIN_PANELS = [   # tout par rapport à la baseline (modèle complet)
     ("kl_final", LENSES, "KL(full model ‖ lens) (nats)",
      "Distribution gap to the full model (lower = closer)"),
+    ("js_final", LENSES, "JS(full model, lens) (nats)",
+     "Symmetric gap to the full model, JS (lower = closer)"),
     ("top1_final", LENSES, "Fraction of tokens",
      "Top-1: same token as the full model (higher = better)"),
     (f"top{TOPK}_final", LENSES, "Fraction of tokens",
@@ -292,12 +461,13 @@ AGREEMENT_PANELS = [   # annexe : les lens entre eux
 def plot(summary: dict, layers: list, title: str, path: Path):
     """Figure principale : chaque lens par rapport au modèle complet."""
     panels = [p for p in MAIN_PANELS if f"{p[0]}/logit" in summary]
-    _plot_panels(summary, layers, panels, title, path, (2, 2), (13, 9))
+    shape, size = ((2, 2), (13, 9)) if len(panels) <= 4 else ((2, 3), (19, 9))
+    _plot_panels(summary, layers, panels, title, path, shape, size)
 
 
 def plot_agreement(summary: dict, layers: list, title: str, path: Path):
     """Annexe : accord des lens entre eux, deux à deux."""
-    _plot_panels(summary, layers, AGREEMENT_PANELS, title, path, (1, 3), (16, 4.8))
+    _plot_panels(summary, layers, AGREEMENT_PANELS, title, path, (1, 3), (18, 5.2))
 
 
 def _plot_panels(summary, layers, panels, title, path, shape, size):
@@ -306,9 +476,13 @@ def _plot_panels(summary, layers, panels, title, path, shape, size):
     import matplotlib.pyplot as plt
 
     fig, axes = plt.subplots(*shape, figsize=size, constrained_layout=True)
+    for ax in np.ravel(axes)[len(panels):]:   # cases vides (5 panneaux sur une grille 2 x 3)
+        ax.set_visible(False)
     for ax, (metric, series, ylabel, group) in zip(np.ravel(axes), panels):
         for s in series:
             name = f"{s[0]}-{s[1]}" if isinstance(s, tuple) else s
+            if f"{metric}/{name}" not in summary:   # anciens résultats sans Jacobian lens
+                continue
             st = summary[f"{metric}/{name}"]
             if metric == "ce":   # affichée en perplexité = exp(CE moyenne) ; l'IC suit (exp croissante)
                 st = {k: np.exp(st[k]) for k in ("mean", "lo", "hi")}
@@ -320,14 +494,14 @@ def _plot_panels(summary, layers, panels, title, path, shape, size):
             # dernière couche et les étiquettes s'y chevauchent ; la légende suffit
         # baseline = modèle complet (sortie de la dernière couche) : KL nulle, accord
         # top-1 parfait, perplexité du modèle
-        baseline = {"kl_final": 0.0, "top1_final": 1.0, f"top{TOPK}_final": 1.0,
+        baseline = {"kl_final": 0.0, "js_final": 0.0, "top1_final": 1.0, f"top{TOPK}_final": 1.0,
                     "ce": float(np.exp(summary["ce/logit"]["mean"][-1]))}.get(metric)
         if baseline is not None:
             ax.axhline(baseline, color=INK_2, linestyle="--", linewidth=1.2,
                        label=f"baseline (full model{f', {baseline:.1f}' if metric == 'ce' else ''})")
         if metric == "ce":
             ax.set_yscale("log")
-        if metric in ("js", "kl_final"):
+        if metric in ("js", "kl_final", "js_final"):
             ax.set_yscale("symlog", linthresh=1e-2)
             ax.set_ylim(bottom=0)          # divergences >= 0
         if metric.startswith(("top", "jaccard")):
@@ -335,7 +509,7 @@ def _plot_panels(summary, layers, panels, title, path, shape, size):
         ax.set_title(group, fontsize=10, color=INK, loc="left")
         ax.set_ylabel(ylabel, color=INK)
         ax.set_xlabel("layer (output of block i)", color=INK)
-        ax.set_xticks(layers)
+        ax.set_xticks(layers if len(layers) <= 16 else layers[::2] + ([layers[-1]] if len(layers) % 2 == 0 else []))
         ax.grid(color=GRID, linewidth=0.8)
         ax.set_axisbelow(True)
         for side in ("top", "right"):
@@ -347,16 +521,78 @@ def _plot_panels(summary, layers, panels, title, path, shape, size):
     plt.close(fig)
 
 
+def plot_tradeoff(report: dict, name: str, path: Path):
+    """Précision vs temps : (a) temps de lecture d'une couche par lens ; (b, c) accord
+    top-1 et KL avec le modèle complet en fonction du temps total pour obtenir la
+    lecture de la couche l (modèle jusqu'au bloc l + lecture). Un point = une couche."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    T, s, layers = report["timing"], report["datasets"][name]["summary"], report["layers"]
+    has_prefix = "prefix_ms" in T
+    full = T["full_ms"]["median"][0] if has_prefix else None
+    fig, axes = plt.subplots(1, 3, figsize=(19, 5.6), constrained_layout=True)
+
+    ax = axes[0]
+    for lens_name in LENSES:
+        r = T["readout_ms"][lens_name]
+        ax.fill_between(layers, r["q25"], r["q75"], color=COLORS[lens_name], alpha=0.15, linewidth=0)
+        ax.plot(layers, r["median"], color=COLORS[lens_name], linewidth=2, marker="o", markersize=4, label=lens_name)
+    if full is not None:
+        ax.axhline(full, color=INK_2, linestyle="--", linewidth=1.2, label=f"full model, one token ({full:.0f} ms)")
+    ax.set_yscale("log")
+    ax.set_xlabel("layer read (output of block i)", color=INK)
+    ax.set_ylabel("readout time (ms, median, log scale)", color=INK)
+    ax.set_title("Cost of reading one layer (lower = cheaper)", fontsize=10, color=INK, loc="left")
+
+    for ax, metric, ylabel, title in (
+            (axes[1], "top1_final", "Fraction of tokens", "Top-1 agreement vs time to get the reading"),
+            (axes[2], "kl_final", "KL(full model ‖ lens) (nats)", "KL vs time to get the reading")):
+        for lens_name in LENSES:
+            x = np.array(T["readout_ms"][lens_name]["median"])
+            if has_prefix:
+                x = x + np.array(T["prefix_ms"]["median"])
+            ax.plot(x, s[f"{metric}/{lens_name}"]["mean"], color=COLORS[lens_name], linewidth=2,
+                    marker="o", markersize=4, label=lens_name)
+        if full is not None:
+            ax.axvline(full, color=INK_2, linestyle="--", linewidth=1.2, label="full model, one token")
+            ax.plot([full], [1.0 if metric == "top1_final" else 0.0], marker="*", markersize=14,
+                    color=INK, linestyle="none", label="full model")
+        ax.set_xscale("log")
+        if metric == "kl_final":
+            ax.set_yscale("symlog", linthresh=1e-2)
+            ax.set_ylim(bottom=0)
+        else:
+            ax.set_ylim(-0.02, 1.02)
+        ax.set_xlabel(("model up to layer l + readout" if has_prefix else "readout only") + " (ms, log scale)",
+                      color=INK)
+        ax.set_ylabel(ylabel, color=INK)
+        ax.set_title(title, fontsize=10, color=INK, loc="left")
+
+    for ax in axes:
+        ax.grid(color=GRID, linewidth=0.8)
+        ax.set_axisbelow(True)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        ax.legend(fontsize=8, frameon=False)
+    fig.suptitle(f"{report['args']['model']}: accuracy vs time ({name}, {T['n_tokens']} tokens timed, "
+                 f"{T['device']}, one point per layer)", color=INK)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
 # ---------- Qualitatif ----------
 
-def qualitative(adapter, lens, frame, layers: list, k: int = 5) -> list:
+def qualitative(adapter, lens, J, frame, layers: list, k: int = 5) -> list:
     tok = adapter.tokenizer
     dev = _device(adapter)
     rows = []
-    for prompt in PROMPTS:
+    for prompt in tqdm(PROMPTS, desc="exemples qualitatifs", unit="prompt"):
         ids = tok(prompt, return_tensors="pt", add_special_tokens=False)["input_ids"].to(dev)
-        trace = _forward_trace(adapter, ids, keep=ids.shape[1])
-        lp = readings(adapter, lens, trace, lex_trace(frame, ids), ids.shape[1] - 1, layers)
+        with torch.no_grad():
+            trace = _forward_trace(adapter, ids, keep=ids.shape[1])
+            lp = readings(adapter, lens, J, trace, lex_trace(frame, ids), ids.shape[1] - 1, layers)
         table = {}
         for name in LENSES:
             top = lp[name].exp().topk(k, -1)
@@ -403,31 +639,41 @@ def replot(d: Path, n_boot: int, seed: int):
             # rang = 10 ** log10rank ; dans le top-k si rang <= k
             topk = {f"top{TOPK}_final/{lens}":
                     (np.round(10 ** z[f"log10rank_final__{lens}"]) <= TOPK).astype(np.float64)
-                    for lens in LENSES}
+                    for lens in LENSES if f"log10rank_final__{lens}" in z}
             per_token = [{k: v[i] for k, v in topk.items()} for i in range(len(z["seq"]))]
             s.update(summarize(per_token, z["seq"].tolist(), n_boot, rng))
         make_figures(s, report["layers"], report["args"]["model"], name, ds["n_tokens"], ds["n_seqs"], d)
+        if "timing" in report:
+            plot_tradeoff(report, name, d / f"tradeoff_{name}.png")
     (d / "results.json").write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
 
-def evaluate_set(name, adapter, lens, frame, seqs, n_pos, layers, rng, checks, save):
+def evaluate_set(name, adapter, lens, J, frame, seqs, n_pos, layers, rng, checks, save):
     per_token, seq_of, times = [], [], []
     dev = _device(adapter)
-    for s, ids in enumerate(tqdm(seqs, desc=name, unit="séq")):
+    bar = tqdm(total=len(seqs) * n_pos, desc=f"lectures {name} ({len(seqs)} séq x {n_pos} positions)",
+               unit="token")
+    for s, ids in enumerate(seqs):
         ids = ids.to(dev)
         positions = sample_positions(rng, ids.shape[1], n_pos)
+        bar.set_postfix_str(f"séquence {s + 1}/{len(seqs)}")
         with torch.no_grad():
             trace = _forward_trace(adapter, ids, keep=ids.shape[1])     # [n_layers, L, H]
         lex = lex_trace(frame, ids)
         if "alignment" not in checks:
             require("alignment", check_alignment(trace, lex, positions[:2], layers), checks, save)
+        if "jacobian" not in checks:
+            with torch.no_grad():
+                require("jacobian", check_jacobian(adapter, J, ids, trace, positions[:2], layers), checks, save)
         for pos in positions:
             t0 = time.perf_counter()
             with torch.no_grad():
-                lp = readings(adapter, lens, trace, lex, pos, layers)
+                lp = readings(adapter, lens, J, trace, lex, pos, layers)
             times.append(time.perf_counter() - t0)
             per_token.append(token_metrics(lp, int(ids[0, pos + 1])))
             seq_of.append(s)
+            bar.update(1)
         del trace, lex
+    bar.close()
     require(f"final_layer/{name}", check_final(per_token), checks, save)
     return per_token, seq_of, times
 
@@ -436,6 +682,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", default="qwen3.5-4b")
     ap.add_argument("--lens", default=None, help="défaut : lenses/<modèle>.pt")
+    ap.add_argument("--jacobian", default=None, help="défaut : lenses/<modèle>-jacobian.pt (fit_jacobian_lens.py)")
     ap.add_argument("--datasets", nargs="+", default=["wikitext", "fineweb"], choices=["wikitext", "fineweb"])
     ap.add_argument("--wikitext-seqs", type=int, default=50)
     ap.add_argument("--wikitext-len", type=int, default=256)
@@ -448,6 +695,8 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--pilot", action="store_true", help="5 séquences par jeu + estimation du temps total")
     ap.add_argument("--skip-repro", action="store_true", help="saute le contrôle de reproduction")
+    ap.add_argument("--timing-tokens", type=int, default=40,
+                    help="tokens chronométrés (lecture couche par couche) ; 0 = pas de chronométrage")
     ap.add_argument("--out", default=None, help="défaut : results/compare_readings/<horodatage>")
     ap.add_argument("--replot", default=None, metavar="DOSSIER",
                     help="régénère seulement les figures depuis DOSSIER/results.json (aucun calcul)")
@@ -467,17 +716,40 @@ def main():
     def save():
         (out / "results.json").write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
 
+    t_start = time.perf_counter()
+    n_timing = min(args.timing_tokens, 5) if args.pilot else args.timing_tokens
+    n_stages = 4 + (not args.skip_repro) + len(args.datasets) + (n_timing > 0)
+    k = iter(range(1, n_stages + 1))
+
+    lens_file = args.lens or f"lenses/{args.model}.pt"
+    jac_file = args.jacobian or f"lenses/{args.model}-jacobian.pt"
+    for f in (lens_file, jac_file):
+        if not Path(f).exists():
+            sys.exit(f"fichier absent : {f} (train_lens.py / fit_jacobian_lens.py d'abord)")
+
+    stage(next(k), n_stages, f"comparaison {args.model} : chargement du modèle, du tuned lens et du Jacobian lens")
     adapter = ModelFactory.load_class(name=args.model, quant=None)
-    lens = TunedLens.load(args.lens or f"lenses/{args.model}.pt", adapter)
+    lens = TunedLens.load(lens_file, adapter)
+    jac = torch.load(jac_file, map_location="cpu", weights_only=True)
+    if jac.get("model") not in (None, args.model):
+        sys.exit(f"{jac_file} : Jacobian lens de {jac['model']}, pas de {args.model}")
+    J = jac["jacobian"].to(_device(adapter))     # [n_layers, H, H] en float16
     n = adapter.num_layers
+    if J.shape != (n, _hidden_size(adapter), _hidden_size(adapter)):
+        sys.exit(f"{jac_file} : forme {tuple(J.shape)} incompatible avec {args.model}")
     layers = list(lens.layers) + [n - 1]            # plage du tuned lens + dernière couche
     report["layers"] = layers
+    report["lens_files"] = {"tuned": lens_file, "jacobian": jac_file,
+                            "jacobian_fit": {k_: v for k_, v in jac.items() if k_ != "jacobian"}}
     train_meta = lens.meta.get("train", {})
     ds_name = train_meta.get("dataset", "HuggingFaceFW/fineweb")
     ds_subset = train_meta.get("subset", "sample-10BT")
     tqdm.write(f"{args.model} : {n} couches, comparées : {layers}")
 
     # Lexframe, calibré sur FineWeb
+    stage(next(k), n_stages, f"comparaison {args.model} : calibration de LexFrame "
+                             f"({args.calib_docs} documents FineWeb ; refaite si absente du cache, "
+                             f"de quelques minutes à ~35 min)")
     t0 = time.perf_counter()
     frame = lf.Frame(adapter.model, adapter.tokenizer).config(progress=True)   # barre tqdm de lexframe
     if args.samples is not None:
@@ -491,9 +763,11 @@ def main():
                           "calibration_texts": f"{ds_name}/{ds_subset} docs "
                                                f"{args.calib_skip_docs}..{args.calib_skip_docs + args.calib_docs}"}
     checks["calibration"] = {"ok": True, "warnings": [str(w.message) for w in caught]}
+    tqdm.write(f"calibration : {(time.perf_counter() - t0) / 60:.1f} min")
     del texts
 
     # Jeux d'évaluation
+    stage(next(k), n_stages, f"comparaison {args.model} : chargement des textes d'évaluation ({', '.join(args.datasets)})")
     sets = {}
     if "wikitext" in args.datasets:
         n_seq = 5 if args.pilot else args.wikitext_seqs
@@ -504,12 +778,16 @@ def main():
         n_val = saved["n_tokens"] // (seq_len - 2) if saved else 16
         val = load_sequences(adapter.tokenizer, n_val, seq_len, ds_name, ds_subset)
         if not args.skip_repro:
+            stage(next(k), n_stages, f"comparaison {args.model} : contrôle de reproduction du tuned lens "
+                                     f"({len(val)} séquences de validation)")
             require("reproduction", check_reproduction(adapter, lens, val), checks, save)
         if "fineweb" in args.datasets:
             sets["fineweb"] = (val[:5] if args.pilot else val, args.fineweb_pos)
 
     for name, (seqs, n_pos) in sets.items():
-        per_token, seq_of, times = evaluate_set(name, adapter, lens, frame, seqs, n_pos,
+        stage(next(k), n_stages, f"comparaison {args.model} : lectures des 4 lens sur {name} "
+                                 f"({len(seqs) * n_pos} tokens x {len(layers)} couches)")
+        per_token, seq_of, times = evaluate_set(name, adapter, lens, J, frame, seqs, n_pos,
                                                 layers, rng, checks, save)
         summary = summarize(per_token, seq_of, args.bootstrap, rng)
         report["datasets"][name] = {
@@ -522,7 +800,23 @@ def main():
         save()
         tqdm.write(f"{name} : {len(per_token)} tokens, {np.mean(times):.2f} s / token")
 
-    rows = qualitative(adapter, lens, frame, layers)
+    if n_timing > 0:
+        timed = "wikitext" if "wikitext" in sets else next(iter(sets))
+        stage(next(k), n_stages, f"comparaison {args.model} : chronométrage des lectures "
+                                 f"({n_timing} tokens {timed}, chaque lens, chaque couche, une à la fois)")
+        report["timing"] = timing_pass(adapter, lens, J, frame, sets[timed][0], layers, n_timing, rng)
+        report["timing"]["dataset"] = timed
+        save()
+        for name in report["datasets"]:
+            plot_tradeoff(report, name, out / f"tradeoff_{name}.png")
+        r = report["timing"]["readout_ms"]
+        tqdm.write("lecture d'une couche (ms, médiane sur les couches) : "
+                   + ", ".join(f"{n_} {np.median(r[n_]['median']):.1f}" for n_ in LENSES)
+                   + (f" ; modèle complet (un token) {report['timing']['full_ms']['median'][0]:.1f}"
+                      if "full_ms" in report["timing"] else ""))
+
+    stage(next(k), n_stages, f"comparaison {args.model} : exemples qualitatifs et sauvegarde")
+    rows = qualitative(adapter, lens, J, frame, layers)
     report["qualitative"] = rows
     (out / "qualitative.md").write_text(qualitative_md(rows), encoding="utf-8")
 
@@ -535,8 +829,9 @@ def main():
         report["pilot_estimate_min"] = est
         tqdm.write("Estimation production (lectures seules, minutes) : "
                    + ", ".join(f"{k} {v:.0f}" for k, v in est.items()))
+    report["total_min"] = (time.perf_counter() - t_start) / 60
     save()
-    tqdm.write(f"Résultats : {out}")
+    tqdm.write(f"Résultats : {out} ({report['total_min']:.0f} min au total)")
 
 
 if __name__ == "__main__":
