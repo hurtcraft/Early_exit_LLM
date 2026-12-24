@@ -15,3 +15,4 @@ bitsandbytes==0.50.2   # quantification 8bit / 4bit uniquement
 lm_eval==0.4.13
 matplotlib==3.11.2
 tqdm==4.70.1
+lexframe==1.6.1   # lecture LexFrame + baseline Jacobian lens (compare_readings.py, fit_jacobian_lens.py)
