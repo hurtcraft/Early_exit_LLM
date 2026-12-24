@@ -111,7 +111,7 @@ for p in "${PRESETS[@]}"; do
         echo "  déjà présent : étape sautée (supprimer le fichier pour la refaire)"
     else
         t=$(date +%s); log="logs/paper/${STAMP}_${model}${TAG}_1_tuned.log"
-        args=(train_lens.py --models "$model" --min-layer 0 --suffix "${TAG}-all" --tokens "$TOKENS")
+        args=(train_lens.py --models "$model" --min-layer 0 --suffix="${TAG}-all" --tokens "$TOKENS")
         if ! run_logged "$log" $PYTHON "${args[@]}"; then
             if grep -q "OutOfMemoryError\|out of memory" "$log"; then
                 echo "  manque de mémoire GPU : nouvel essai avec --groups 2"
