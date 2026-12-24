@@ -62,7 +62,7 @@ if [ -z "${TMUX:-}" ] && [ "${PAPER_INNER:-}" != "1" ]; then
         exit 1
     fi
     mkdir -p logs/paper
-    log="logs/paper/$(date +%Y%m%d_%H%M%S)$( [ "$PILOT" = "1" ] && echo _pilot ).log"
+    log="logs/paper/$(date +%Y%m%d_%H%M%S)$( [ "$PILOT" = "1" ] && echo _pilot || true ).log"
     env_vars="PAPER_INNER=1 PYTHON=$(printf '%q' "$PYTHON") PILOT=$(printf '%q' "$PILOT")"
     env_vars+=" TOKENS=$(printf '%q' "$TOKENS") JAC_SIZE=$(printf '%q' "$JAC_SIZE") CALIB_DOCS=$(printf '%q' "$CALIB_DOCS")"
     cmd="$env_vars bash $(printf '%q' "./$SCRIPT") ${PRESETS[*]} 2>&1 | tee -a $(printf '%q' "$log"); exec bash"

@@ -74,6 +74,16 @@ fi
 echo "==> Dépendances Python"
 python -m pip install -r requirements.txt -q
 
+# requirements.txt (lexframe) peut mettre torch à jour depuis PyPI sans torchaudio ni
+# torchvision : transformers plante alors à l'import de Qwen3.5 (« compiled with
+# different CUDA versions »). On les réaligne sur le CUDA du torch installé.
+TORCH_CUDA=$(torch_cuda)
+if [ -n "$TORCH_CUDA" ]; then
+    echo "==> torchaudio / torchvision réalignés sur torch (cu$TORCH_CUDA)"
+    python -m pip install -q --force-reinstall --no-deps torchaudio torchvision \
+        --index-url "https://download.pytorch.org/whl/cu$TORCH_CUDA"
+fi
+
 # --------------------------------------------------
 # Kernels optimisés des couches DeltaNet de Qwen3.5. Sans eux, transformers se rabat
 # sur une implémentation PyTorch correcte mais beaucoup plus lente.
