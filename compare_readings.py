@@ -24,7 +24,9 @@ Jeux d'évaluation :
   fineweb  : les séquences de validation FineWeb du tuned lens (même distribution
              que son entraînement, jamais vues).
 Lexframe est calibré sur FineWeb (documents après la validation du tuned lens),
-comme le tuned lens est entraîné sur FineWeb.
+comme le tuned lens est entraîné sur FineWeb. Calibration croisée : --calib-source
+wikitext calibre sur des articles de WikiText-103 train (même budget : lexframe tire
+toujours 1024 blocs de 256 tokens répartis sur les textes fournis).
 
 Numérotation : couche i = sortie du bloc i (convention de early_exit/layers.py).
 Chez lexframe la couche 0 est l'embedding : couche i ici = trace[i + 1] lexframe.
@@ -51,6 +53,7 @@ import argparse
 import itertools
 import json
 import math
+import re
 import sys
 import time
 import warnings
@@ -114,6 +117,33 @@ def wikitext_sequences(tokenizer, n: int, seq_len: int) -> list:
         raise RuntimeError(f"WikiText test : {n_chunks} séquences < {n}")
     starts = np.linspace(0, n_chunks - 1, n).round().astype(int) * seq_len
     return [torch.tensor(ids[s:s + seq_len], dtype=torch.long)[None] for s in starts]
+
+
+WIKI_HEADING = re.compile(r"^ = [^=].* = $")   # titre d'article WikiText (« = Titre = »)
+
+
+def wikitext_texts(n: int) -> list:
+    """n articles de WikiText-103 train (texte brut), pour la calibration croisée de
+    lexframe. Disjoints des séquences d'évaluation, tirées de la partie test."""
+    from datasets import load_dataset
+    ds = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="train", streaming=True)
+    articles, cur = [], []
+    bar = tqdm(total=n, desc="articles WikiText train (calibration)", unit="article")
+    for row in ds:
+        line = row["text"]
+        if WIKI_HEADING.match(line.rstrip("\n")) and cur:
+            articles.append("".join(cur))
+            bar.update(1)
+            cur = []
+            if len(articles) >= n:
+                break
+        cur.append(line)
+    if cur and len(articles) < n:
+        articles.append("".join(cur))
+    bar.close()
+    if len(articles) < n:
+        raise RuntimeError(f"WikiText train : {len(articles)} articles < {n}")
+    return articles
 
 
 def fineweb_texts(dataset: str, subset: str | None, skip: int, n: int) -> list:
@@ -690,6 +720,9 @@ def main():
     ap.add_argument("--fineweb-pos", type=int, default=25, help="positions par séquence de validation")
     ap.add_argument("--calib-skip-docs", type=int, default=1000, help="documents FineWeb sautés (validation du lens)")
     ap.add_argument("--calib-docs", type=int, default=3000)
+    ap.add_argument("--calib-source", choices=["fineweb", "wikitext"], default="fineweb",
+                    help="textes de calibration de lexframe : FineWeb (défaut) ou WikiText-103 train "
+                         "(calibration croisée ; l'évaluation WikiText lit la partie test)")
     ap.add_argument("--samples", type=int, default=None, help="échantillons lexframe (défaut lexframe : 64)")
     ap.add_argument("--bootstrap", type=int, default=1000)
     ap.add_argument("--seed", type=int, default=0)
@@ -746,22 +779,29 @@ def main():
     ds_subset = train_meta.get("subset", "sample-10BT")
     tqdm.write(f"{args.model} : {n} couches, comparées : {layers}")
 
-    # Lexframe, calibré sur FineWeb
+    # Lexframe, calibré sur FineWeb (défaut) ou WikiText-103 train (--calib-source wikitext)
+    src_name = "articles WikiText-103 train" if args.calib_source == "wikitext" else "documents FineWeb"
     stage(next(k), n_stages, f"comparaison {args.model} : calibration de LexFrame "
-                             f"({args.calib_docs} documents FineWeb ; refaite si absente du cache, "
+                             f"({args.calib_docs} {src_name} ; refaite si absente du cache, "
                              f"de quelques minutes à ~35 min)")
     t0 = time.perf_counter()
     frame = lf.Frame(adapter.model, adapter.tokenizer).config(progress=True)   # barre tqdm de lexframe
     if args.samples is not None:
         frame = frame.config(samples=args.samples)
-    texts = fineweb_texts(ds_name, ds_subset, args.calib_skip_docs, args.calib_docs)
+    if args.calib_source == "wikitext":
+        texts = wikitext_texts(args.calib_docs)
+        calib_desc = f"Salesforce/wikitext/wikitext-103-raw-v1 train, first {args.calib_docs} articles"
+    else:
+        texts = fineweb_texts(ds_name, ds_subset, args.calib_skip_docs, args.calib_docs)
+        calib_desc = (f"{ds_name}/{ds_subset} docs "
+                      f"{args.calib_skip_docs}..{args.calib_skip_docs + args.calib_docs}")
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         frame = frame.calibrate(texts)
     report["lexframe"] = {"version": getattr(lf, "__version__", "?"),
                           "calibration_s": time.perf_counter() - t0,
-                          "calibration_texts": f"{ds_name}/{ds_subset} docs "
-                                               f"{args.calib_skip_docs}..{args.calib_skip_docs + args.calib_docs}"}
+                          "calibration_source": args.calib_source,
+                          "calibration_texts": calib_desc}
     checks["calibration"] = {"ok": True, "warnings": [str(w.message) for w in caught]}
     tqdm.write(f"calibration : {(time.perf_counter() - t0) / 60:.1f} min")
     del texts

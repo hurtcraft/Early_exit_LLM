@@ -42,3 +42,6 @@ env/
 .claude/
 .DS_Store
 Thumbs.db
+
+# brouillon du papier (local uniquement)
+paper/
